@@ -1716,6 +1716,108 @@ class WC_Stripe_Intent_Controller_Test extends WP_UnitTestCase {
 	}
 
 	/**
+	 * @since x.x.x
+	 * @dataProvider provide_orders_paid_during_failed_order_request
+	 * @param string $paid_at When another request pays the order: while the intent is fetched, or just before the failed status is written.
+	 * @param bool   $has_error Whether the intent reports an error.
+	 */
+	public function test_update_failed_order_does_not_change_an_order_paid_meanwhile( string $paid_at, bool $has_error ): void {
+		wp_set_current_user( 0 );
+		Ajax_Test_Helper::init_hooks();
+		$original_post    = $_POST;
+		$original_request = $_REQUEST;
+		$order            = WC_Helper_Order::create_order( 0 );
+		$order_id         = $order->get_id();
+		$intent_id        = 'pi_paid_meanwhile';
+		$order->set_payment_method( 'stripe' );
+		$order->update_meta_data( '_stripe_intent_id', $intent_id );
+		$order->save();
+
+		// Stands in for the webhook that pays the order from another request.
+		$pay_order = function () use ( $order_id ) {
+			$stored_order = wc_get_order( $order_id );
+			if ( $stored_order->has_status( 'pending' ) ) {
+				$stored_order->update_status( 'processing' );
+			}
+		};
+
+		$intent       = [
+			'id'                 => $intent_id,
+			'object'             => 'payment_intent',
+			'status'             => $has_error ? 'requires_payment_method' : 'succeeded',
+			'last_payment_error' => $has_error ? [
+				'code'    => 'card_declined',
+				'message' => 'Your card was declined.',
+			] : null,
+			'latest_charge'      => null,
+		];
+		$api_response = function ( $preempt, $args, $url ) use ( $intent, $intent_id, $paid_at, $pay_order ) {
+			if ( false === strpos( $url, 'payment_intents/' . $intent_id ) ) {
+				return $preempt;
+			}
+			if ( 'intent_fetch' === $paid_at ) {
+				$pay_order();
+			}
+			return [
+				'response' => [ 'code' => 200 ],
+				'headers'  => [],
+				'body'     => wp_json_encode( $intent ),
+			];
+		};
+		// The error is logged right before the exception that marks the order failed.
+		$log_listener    = function ( $message ) use ( $paid_at, $pay_order ) {
+			if ( 'before_failed_status' === $paid_at && false !== strpos( $message, 'Error when processing payment' ) ) {
+				$pay_order();
+			}
+			return $message;
+		};
+		$notices         = [];
+		$notice_listener = function ( $message ) use ( &$notices ) {
+			$notices[] = $message;
+			return $message;
+		};
+		add_filter( 'pre_http_request', $api_response, 10, 3 );
+		add_filter( 'woocommerce_logger_log_message', $log_listener );
+		add_filter( 'woocommerce_add_error', $notice_listener );
+		$_POST                   = [
+			'order_id'  => $order_id,
+			'intent_id' => $intent_id,
+		];
+		$_REQUEST['_ajax_nonce'] = wp_create_nonce( 'wc_stripe_update_failed_order_nonce' );
+
+		ob_start();
+		try {
+			$this->mock_controller->update_failed_order_ajax();
+			$response = json_decode( ob_get_contents(), true );
+		} finally {
+			ob_end_clean();
+			remove_filter( 'pre_http_request', $api_response, 10 );
+			remove_filter( 'woocommerce_logger_log_message', $log_listener );
+			remove_filter( 'woocommerce_add_error', $notice_listener );
+			Ajax_Test_Helper::remove_hooks();
+			$_POST    = $original_post;
+			$_REQUEST = $original_request;
+		}
+
+		$this->assertTrue( $response['success'] );
+		$this->assertSame( 'processing', wc_get_order( $order_id )->get_status() );
+		$this->assertSame( [], $notices );
+	}
+
+	/**
+	 * Data provider for {@see test_update_failed_order_does_not_change_an_order_paid_meanwhile()}.
+	 *
+	 * @since x.x.x
+	 */
+	public function provide_orders_paid_during_failed_order_request(): array {
+		return [
+			'paid while the intent is fetched, intent with error'    => [ 'intent_fetch', true ],
+			'paid while the intent is fetched, intent without error' => [ 'intent_fetch', false ],
+			'paid just before the failed status is written'          => [ 'before_failed_status', true ],
+		];
+	}
+
+	/**
 	 * Test that update_order_status_ajax does not fail the order when a customer cancels the payment
 	 * (e.g. closes the Klarna popup), and returns an appropriate JSON error response.
 	 */

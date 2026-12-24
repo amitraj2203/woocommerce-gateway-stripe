@@ -1234,9 +1234,10 @@ class WC_Stripe_Intent_Controller {
 	 * @return void
 	 */
 	public function update_failed_order_ajax() {
-		$order     = false;
-		$order_id  = isset( $_POST['order_id'] ) ? absint( $_POST['order_id'] ) : null;
-		$intent_id = isset( $_POST['intent_id'] ) ? wc_clean( wp_unslash( $_POST['intent_id'] ) ) : '';
+		$order        = false;
+		$order_id     = isset( $_POST['order_id'] ) ? absint( $_POST['order_id'] ) : null;
+		$intent_id    = isset( $_POST['intent_id'] ) ? wc_clean( wp_unslash( $_POST['intent_id'] ) ) : '';
+		$order_helper = WC_Stripe_Order_Helper::get_instance();
 
 		try {
 			$is_nonce_valid = check_ajax_referer( 'wc_stripe_update_failed_order_nonce', false, false );
@@ -1267,6 +1268,10 @@ class WC_Stripe_Intent_Controller {
 					$intent_error = $intent->last_setup_error ?? $intent->error ?? null;
 				}
 
+				// The webhook or another request can settle the order while the intent is fetched from Stripe.
+				// Read the order again, so the updates below start from its current status.
+				$order = $order_helper->get_uncached_order( $order ) ?? $order;
+
 				if ( ! empty( $intent_error ) ) {
 					WC_Stripe_Logger::error( 'Error when processing payment: ' . ( $intent_error->message ?? $intent_error->code ?? 'no message' ) );
 					throw new WC_Stripe_Exception(
@@ -1286,36 +1291,52 @@ class WC_Stripe_Intent_Controller {
 					}
 				}
 
-				// Use the last charge within the intent to proceed.
-				$gateway = $this->get_gateway();
-				$charge  = $gateway->get_latest_charge_from_intent( $intent );
-				if ( ! empty( $charge ) ) {
-					$gateway->process_response( $charge, $order );
+				if ( $order_helper->is_order_payment_settled( $order ) ) {
+					WC_Stripe_Logger::info( "Skipping update_failed_order_ajax for order $order_id; the order was settled by a concurrent request." );
 				} else {
-					// TODO: Add implementation for setup intents.
-					$gateway->process_response( $intent, $order );
+					// Use the last charge within the intent to proceed.
+					$gateway = $this->get_gateway();
+					$charge  = $gateway->get_latest_charge_from_intent( $intent );
+					if ( ! empty( $charge ) ) {
+						$gateway->process_response( $charge, $order );
+					} else {
+						// TODO: Add implementation for setup intents.
+						$gateway->process_response( $intent, $order );
+					}
+					$gateway->save_intent_to_order( $order, $intent );
 				}
-				$gateway->save_intent_to_order( $order, $intent );
 			}
 		} catch ( WC_Stripe_Exception $e ) {
-			// We are expecting an exception to be thrown here.
-			wc_add_notice( $e->getLocalizedMessage(), 'error' );
-			WC_Stripe_Logger::error(
-				'Error updating failed order.',
-				[
-					'order_id'      => $order_id,
-					'intent_id'     => $intent_id,
-					'error_message' => $e->getMessage(),
-				]
-			);
+			// The order may have been paid since it was last read. A paid order must not be marked failed,
+			// and the shopper must not be told to pay again.
+			$is_order_settled = false;
+			if ( $order instanceof WC_Order ) {
+				$order            = $order_helper->get_uncached_order( $order ) ?? $order;
+				$is_order_settled = $order_helper->is_order_payment_settled( $order );
+			}
 
-			/**
-			 * This action is documented in includes/compat/trait-wc-stripe-subscriptions.php.
-			 */
-			do_action( 'wc_gateway_stripe_process_payment_error', $e, $order );
+			if ( $is_order_settled ) {
+				WC_Stripe_Logger::info( "Skipping the failed status for order $order_id; the order was settled by a concurrent request." );
+			} else {
+				// We are expecting an exception to be thrown here.
+				wc_add_notice( $e->getLocalizedMessage(), 'error' );
+				WC_Stripe_Logger::error(
+					'Error updating failed order.',
+					[
+						'order_id'      => $order_id,
+						'intent_id'     => $intent_id,
+						'error_message' => $e->getMessage(),
+					]
+				);
 
-			if ( $order ) {
-				$order->update_status( OrderStatus::FAILED );
+				/**
+				 * This action is documented in includes/compat/trait-wc-stripe-subscriptions.php.
+				 */
+				do_action( 'wc_gateway_stripe_process_payment_error', $e, $order );
+
+				if ( $order ) {
+					$order->update_status( OrderStatus::FAILED );
+				}
 			}
 		}
 

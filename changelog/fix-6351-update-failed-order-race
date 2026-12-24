@@ -1,0 +1,4 @@
+Significance: patch
+Type: fix
+
+Read the order again before the failed payment callback updates it, so an order paid by a concurrent request is not marked failed
